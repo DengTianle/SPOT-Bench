@@ -21,6 +21,7 @@ DEFAULT_QWEN_VERSION = "2.5"
 
 
 class QwenVL(ModelStreaming):
+    GENERATION_FAILURE_HINT = "Re-run with --resume to continue from the last completed video."
     STREAM_WINDOW_SECONDS = 4.0
     MAX_NEW_TOKENS = 512
     DETECTION_MAX_NEW_TOKENS = 8
@@ -565,9 +566,9 @@ Your response should sound like a real-time verbal cue.
                 response = self._generate_response(prompt, list(recent_frames))
             except Exception as e:
                 raise RuntimeError(
-                    f"[QwenVL] Generation failed at t={tick_time:.1f}s in "
-                    f"{video_path}. Refusing to write a partial trace; re-run "
-                    "with --resume to continue from the last completed video."
+                    f"[{type(self).__name__}] Generation failed at t={tick_time:.1f}s in "
+                    f"{video_path}. Refusing to write a partial trace. "
+                    f"{self.GENERATION_FAILURE_HINT}"
                 ) from e
             latency_s = timer.finish()
 

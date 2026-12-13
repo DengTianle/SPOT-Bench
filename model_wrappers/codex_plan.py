@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 import numpy as np
@@ -11,6 +12,54 @@ from PIL import Image
 
 from .qwen_vl import QwenVL
 from .utils import GenerationTimer
+
+
+def _parse_codex_response(proc: subprocess.CompletedProcess):
+    """Read a single exec turn, allowing diagnostics before a successful answer."""
+    answer = None
+    completed = False
+    usage = None
+    diagnostics = []
+    for line in proc.stdout.splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"Invalid Codex JSON: {line[:300]} {proc.stderr[-500:]}") from exc
+        kind = event["type"]
+        item = event.get("item") or {}
+        item_type = item.get("type")
+        if item and item_type not in ("agent_message", "reasoning", "error"):
+            raise RuntimeError(f"Unexpected tool/item: {item_type}")
+        if kind in ("error", "turn.failed") or item_type == "error":
+            source = item if item_type == "error" else event
+            detail = source.get("error") or source
+            if isinstance(detail, dict):
+                detail = detail.get("message") or detail.get("text") or json.dumps(detail)
+            diagnostics.append(str(detail)[:1000])
+            if kind == "turn.failed":
+                raise RuntimeError(f"Codex turn failed: {' | '.join(diagnostics[-3:])}")
+            # Never reuse an earlier message if the CLI did not recover.
+            answer = None
+            continue
+        if kind == "item.completed" and item_type == "agent_message":
+            answer = item["text"].strip()
+        if kind == "turn.completed":
+            completed = True
+            usage = event.get("usage")
+
+    if proc.returncode or not completed or not answer:
+        reason = "No complete Codex response"
+        if proc.returncode:
+            reason = f"Codex exited with status {proc.returncode}"
+        if proc.stderr.strip():
+            diagnostics.append(proc.stderr.strip()[-800:])
+        raise RuntimeError(" | ".join([reason, *diagnostics[-3:]]))
+    for message in diagnostics:
+        print(f"[Codex] CLI diagnostic: {message}", file=sys.stderr)
+    return answer, usage
+
 
 class FFmpegReader:
     """Sequential equivalent of the subset of VideoReader used by QwenVL."""
@@ -57,6 +106,8 @@ class FFmpegReader:
 
 
 class Codex(QwenVL):
+    GENERATION_FAILURE_HINT = "Re-run run_codex.py with a new --out directory."
+
     def _model_init(self):
         self.calls = 0
         self.reader = None
@@ -105,20 +156,6 @@ class Codex(QwenVL):
                            "Never call tools or access files. Return only the requested answer.\n")
             p = subprocess.run(cmd + ["--", "-"], input=instruction+prompt, cwd=wd,
                                env=self.env, text=True, capture_output=True, timeout=300)
-            if p.returncode:
-                raise RuntimeError((p.stderr + p.stdout)[-1400:])
-            answer = None
-            completed = False
-            for line in p.stdout.splitlines():
-                event = json.loads(line)
-                item = event.get("item", {})
-                if item and item.get("type") not in ("agent_message", "reasoning"):
-                    raise RuntimeError(f"Unexpected tool/item: {item.get('type')}")
-                if event["type"] == "item.completed" and item.get("type") == "agent_message":
-                    answer = item["text"].strip()
-                if event["type"] == "turn.completed":
-                    completed = True
-                    print(self.calls, self.args.model, len(frames), event.get("usage"), flush=True)
-            if not completed or not answer:
-                raise RuntimeError("No complete Codex response")
+            answer, usage = _parse_codex_response(p)
+            print(self.calls, self.args.model, len(frames), usage, flush=True)
             return answer

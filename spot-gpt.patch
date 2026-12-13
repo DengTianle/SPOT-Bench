@@ -1,0 +1,188 @@
+diff --git a/model_wrappers/__init__.py b/model_wrappers/__init__.py
+index e5cdf12..2cb801d 100644
+--- a/model_wrappers/__init__.py
++++ b/model_wrappers/__init__.py
+@@ -1,6 +1,7 @@
+ # name -> (module, class). Imported lazily so running one model never requires
+ # the dependencies of the others.
+ MODEL_REGISTRY = {
++    "GPT": ("model_wrappers.gpt", "GPT"),
+     "StreamingVLM": ("model_wrappers.streamingvlm", "StreamingVLM"),
+     "MMDuet2": ("model_wrappers.mmduet2", "MMDuet2"),
+     "JoyAI_VL": ("model_wrappers.joyaivl", "JoyAI_VL"),
+diff --git a/model_wrappers/gpt.py b/model_wrappers/gpt.py
+new file mode 100644
+index 0000000..5f4f01a
+--- /dev/null
++++ b/model_wrappers/gpt.py
+@@ -0,0 +1,96 @@
++"""Stateless GPT baseline. Set SPOT_DRY_RUN=1 for an offline silent trace."""
++import json
++import subprocess
++from fractions import Fraction
++
++import numpy as np
++
++from .qwen_vl import QwenVL
++from .utils import GenerationTimer, frames_to_base64_images
++import os
++
++
++class FFmpegReader:
++    """Sequential equivalent of the subset of VideoReader used by QwenVL."""
++    def __init__(self, path):
++        info = subprocess.check_output([
++            "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
++            "stream=width,height,avg_frame_rate,nb_frames", "-of", "json", path,
++        ])
++        meta = json.loads(info)["streams"][0]
++        self.shape = (meta["height"], meta["width"], 3)
++        self.count = int(meta["nb_frames"])
++        self.fps = float(Fraction(meta["avg_frame_rate"]))
++        if self.count <= 0 or self.fps <= 0:
++            raise ValueError("Invalid MP4 frame metadata")
++        self.idx = -1
++        self.proc = subprocess.Popen([
++            "ffmpeg", "-nostdin", "-v", "error", "-noautorotate", "-i", path,
++            "-map", "0:v:0", "-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"
++        ], stdout=subprocess.PIPE)
++
++    def __len__(self):
++        return self.count
++
++    def get_avg_fps(self):
++        return self.fps
++
++    def __getitem__(self, idx):
++        if idx < self.idx or idx >= self.count:
++            raise IndexError(idx)
++        size = int(np.prod(self.shape))
++        while self.idx < idx:
++            self.raw = self.proc.stdout.read(size)
++            if len(self.raw) != size:
++                raise EOFError("FFmpeg stopped before requested frame")
++            self.idx += 1
++        return self
++
++    def asnumpy(self):
++        return np.frombuffer(self.raw, dtype=np.uint8).reshape(self.shape)
++
++    def close(self):
++        self.proc.terminate()
++        self.proc.communicate()
++
++
++class GPT(QwenVL):
++    def _model_init(self):
++        self.reader = None
++        self.model = getattr(self.args, "model_path", None) or "gpt-6.3-astra"
++        self.dry = os.getenv("SPOT_DRY_RUN") == "1"
++        if not self.dry:
++            from openai import OpenAI
++            self.client = OpenAI()
++
++    def _open_video(self, path):
++        self.reader = FFmpegReader(path)
++        return self.reader
++
++    def inference(self, video_path, turns):
++        try:
++            return super().inference(video_path, turns)
++        finally:
++            if self.reader is not None:
++                self.reader.close()
++                self.reader = None
++
++    def _timer(self):
++        return GenerationTimer()
++
++    def _generate_response(self, prompt, frames):
++        content = [{"type": "input_image", "image_url": url, "detail": "high"}
++                   for url in frames_to_base64_images(np.stack(frames))]
++        content.append({"type": "input_text", "text":
++                        "Frames are in chronological order, 0.5 seconds apart.\n" + prompt})
++        if self.dry:
++            print(f"DRY RUN: {len(frames)} frames, returning no")
++            return "no"
++        response = self.client.responses.create(
++            model=self.model, store=False, reasoning={"effort": "low"},
++            input=[{"role": "user", "content": content}],
++        )
++        if response.status != "completed" or not response.output_text.strip():
++            raise RuntimeError(f"Invalid response {response.id}: {response.status}")
++        print(response.model, response.usage)
++        return response.output_text.strip()
+diff --git a/model_wrappers/qwen_vl.py b/model_wrappers/qwen_vl.py
+index 26789af..37cf88b 100644
+--- a/model_wrappers/qwen_vl.py
++++ b/model_wrappers/qwen_vl.py
+@@ -7,13 +7,11 @@ import re
+ from collections import defaultdict, deque
+ from typing import Any, Dict, List
+ 
+-import torch
+-import decord
++
+ 
+ import numpy as np
+ from PIL import Image
+-from qwen_vl_utils import process_vision_info
+-from transformers import AutoModelForVision2Seq, AutoProcessor
++
+ 
+ from .base_model import ModelStreaming
+ from .utils import GenerationTimer, frames_to_base64_images
+@@ -60,6 +58,8 @@ class QwenVL(ModelStreaming):
+         )
+ 
+     def _model_init(self):
++        import torch
++        from transformers import AutoModelForVision2Seq, AutoProcessor
+         model_path = getattr(self.args, "model_path", None) or QWEN_VARIANTS[self.version]
+         try:
+             self.model = AutoModelForVision2Seq.from_pretrained(
+@@ -456,6 +456,8 @@ Your response should sound like a real-time verbal cue.
+         ]
+ 
+     def _generate_response(self, prompt: str, frames: List[np.ndarray]) -> str:
++        import torch
++        from qwen_vl_utils import process_vision_info
+         messages = self._build_messages(prompt, frames)
+         text = self.processor.apply_chat_template(
+             messages, tokenize=False, add_generation_prompt=True
+@@ -492,16 +494,19 @@ Your response should sound like a real-time verbal cue.
+             trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False
+         )[0].strip()
+ 
++    def _open_video(self, path):
++        import decord
++        return decord.VideoReader(path, num_threads=2)
++
++    def _timer(self):
++        import torch
++        return GenerationTimer(torch)
++
+     def inference(self, video_path: str, turns: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+         if not os.path.exists(video_path):
+-            print(f"[QwenVL] Missing video: {video_path}")
+-            return []
++            raise FileNotFoundError(video_path)
+ 
+-        try:
+-            frames = decord.VideoReader(video_path, num_threads=2)
+-        except Exception as e:
+-            print(f"[QwenVL] Failed to read video {video_path}: {e}")
+-            return []
++        frames = self._open_video(video_path)
+ 
+         total_frames = int(len(frames))
+         if total_frames == 0:
+@@ -551,7 +556,7 @@ Your response should sound like a real-time verbal cue.
+ 
+             active_now = list(active)
+             prompt = self._build_prompt(task, active_now)
+-            timer = GenerationTimer(torch).start()
++            timer = self._timer().start()
+             try:
+                 response = self._generate_response(prompt, list(recent_frames))
+             except Exception as e:
