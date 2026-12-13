@@ -61,7 +61,7 @@ bash scripts/soclaas.sh --model deepseek-v4.1-flash --check
 ```
 
 `--list-models` only reads the catalogue. Each `--check` validates the ID
-then sends **one** chat request with 64 synthetic images to test support for
+then sends **one** chat request with 64 synthetic frames to test support for
 ordered image inputs. No dataset files are needed. A pass checks the first
 and last colors. Actual frame payloads can be larger. If a model is missing,
 check the IDs enabled for your key. For HTTP 400/413 check the provider's
@@ -72,7 +72,7 @@ never substitutes another model or silently drops frames.
 ### Diagnose a rejected request
 
 ```bash
-bash scripts/soclaas.sh --model qwen4:35b --diagnose
+bash scripts/soclaas.sh --model deepseek-v4.1-flash --diagnose
 ```
 
 This makes up to three synthetic chat requests, stopping at the first failure.
@@ -81,10 +81,13 @@ free-form error messages because they could contain private dataset content.
 
 1. A failure on text alone points to the selected endpoint or chat parameters.
 2. If text works but a single image fails, check the deployment's image support.
-3. If one image passes but 64 fail, inspect the error for image count, context
+3. If one image passes but the 64-frame request fails, inspect the error for image count, context
    length or payload size limits. Account quota and per-request limits are separate.
 
-Only for case 3, try an **alternative input format** with the same 64 timestamps.
+### Four-image Qwen deployment
+
+The `qwen4:35b` deployment has a four-image limit, so this ID defaults to
+four chronological 4×4 grids. The following spells out that default.
 
 ```bash
 bash scripts/soclaas.sh --model qwen4:35b --check --images-per-request 4
@@ -93,11 +96,51 @@ bash scripts/soclaas.sh --model qwen4:35b --check --images-per-request 4
 Use the same `--images-per-request 4` on the benchmark command with a new output
 directory. Values 16, 4 and 1 group the frames into 2×2, 4×4 and 8×8 grids
 respectively, read left to right then top to bottom. Each grid has a maximum
-long edge of 1024 pixels. The default 64 sends one image per frame. The grid
+long edge of 1024 pixels. All other IDs default to 64 separate images. The grid
 format changes spatial detail and prompting, so report grid results separately
 and use matching settings for comparisons. Checkpoints cannot mix formats.
 
-## Pilot all four combinations
+## Resume a pilot after a length stop
+
+Keep the original output directory intact. `settings.json` describes the initial
+run. A `slot_*.json` can represent a partially evaluated event. Only
+`summary.json` indicates completion. From the same project root, resume the
+existing one-video pilots with the same data path, seed, task and input format.
+
+```bash
+for model in deepseek-v4.1-flash glm-5.3-flash; do
+    for task in ABD PNR; do
+        out="results/pilot/$model/$task"
+        if [[ -f "$out/settings.json" && ! -f "$out/summary.json" ]]; then
+            bash scripts/soclaas.sh --model "$model" --task "$task" --n 1 \
+                --live --resume --max-calls 50 --out "$out"
+        fi
+    done
+done
+```
+
+The two IDs above now default to `--max-tokens 8192`. Live inference retries
+a `length` stop once at the same second with `--retry-max-tokens 16384` if the
+call budget allows. A primary cap of 16384 or higher disables the default retry.
+Other IDs default to 2048 and no retry. Pass a larger retry limit explicitly to
+enable it, or zero to disable it. Synthetic checks never retry.
+
+If a request still hits the cap, review the prompt, completion and reasoning
+token counts printed when supplied by the gateway. A context limit can also
+cause a length stop. If the completion reached 16384 and the deployment has
+enough context, try `--max-tokens 32768` on resume. For **new** runs you can test
+`--reasoning-effort low` with `--check` first. Provider support depends on
+the gateway. See the [DeepSeek](https://api-docs.deepseek.com/api/create-chat-completion/)
+and [GLM](https://docs.z.ai/api-reference/llm/chat-completion) parameters.
+
+Only the token caps may change on resume among generation options. New answers
+record their cap and older ones inherit the original cap in `settings.json`.
+The `truncations` list records seconds and available usage counts, with no
+partial text. Truncations never count as predictions or advance the sweep.
+The summary lists the token caps that produced answers and the number of
+recorded truncations since this update.
+
+## Run new pilots
 
 Preview the maximum chat calls offline. The default subset is one video per
 task with seed 42. Identical annotations, seed and subset size select the same
@@ -133,8 +176,8 @@ sbatch --cpus-per-task=2 --mem=4G --time=02:00:00 scripts/soclaas.sh \
     --model qwen4:35b --task ABD --n 1 --live --max-calls 50 --out results/slurm/qwen-abd
 ```
 
-The cap (default 50) applies to chat requests per invocation. The model list
-request is separate. SDK retries are disabled. Reaching the cap with work left
+The cap (default 50) applies to live chat requests per invocation, including
+length retries. The model list request is separate. SDK retries are disabled. Reaching the cap with work left
 exits nonzero. After a time limit, API error or budget stop, run the same
 command with `--resume` appended. Completed answers are checkpointed after
 each call. An interrupted request without a saved answer can be repeated.
@@ -154,7 +197,7 @@ Scoring is local and needs no judge or separate `score.py` step.
   timeliness. We implement that using the [released scorer](../evals/config.py)
   cutoff of 0.05, including the Gaussian shoulders. We use integer video
   seconds from query onset through clip end. No eligible seconds yields zero.
-- Each fresh request has 64 chronological JPEGs followed by the current
+- Each fresh request has 64 chronological frames followed by the current
   question in the repository's [Qwen detection prompt](../model_wrappers/qwen_vl.py).
   The model receives no gold timestamps, response labels from the annotations,
   previous responses or future frames. We sample uniformly from
@@ -163,6 +206,6 @@ Scoring is local and needs no judge or separate `score.py` step.
   of 512 pixels are adapter choices. The gateway can apply further processing.
 - The first single-word answer matching the repository's detection rules
   stops that slot. The score is its timeliness at that second. Misses score
-  zero. Truncated or empty API responses stop the run for diagnosis. The
+  zero. Persistent truncation or an empty API response stops the run for diagnosis. The
   simulated clock excludes network latency. Section 5 reports T-score@1 only,
   since early stopping suppresses false positives.

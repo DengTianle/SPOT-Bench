@@ -75,6 +75,7 @@ class SoCLaaSTests(unittest.TestCase):
         make_video(self.video)
         self.args = SimpleNamespace(
             check=False, diagnose=False, list_models=False, images_per_request=64,
+            max_tokens=2048, retry_max_tokens=0, reasoning_effort=None,
             data=root, out=root / "results", task="PNR", n=1, seed=42,
             model=CHAT_IDS[0], all=False, live=True, max_calls=1, resume=False,
         )
@@ -108,8 +109,9 @@ class SoCLaaSTests(unittest.TestCase):
                 "message": "Too many images. Bearer fake-credential data:image/jpeg;base64,PRIVATE",
                 "code": "limit", "param": "messages[0].content",
             }})
-        return httpx.Response(200, json={"choices": [{
-            "index": 0, "finish_reason": self.finish,
+        reason = next(self.finishes) if hasattr(self, "finishes") else self.finish
+        return httpx.Response(200, json={"usage": getattr(self, "usage", None), "choices": [{
+            "index": 0, "finish_reason": reason,
             "message": {"role": "assistant", "content": next(self.answers)},
         }]})
 
@@ -170,9 +172,70 @@ class SoCLaaSTests(unittest.TestCase):
 
     def test_truncation_is_not_a_miss(self):
         self.finish = "length"
+        self.args.retry_max_tokens = 8192
         with self.assertRaisesRegex(RuntimeError, "Incomplete"):
             run_soclaas.run(self.args)
-        self.assertFalse(list(self.args.out.glob("slot_*.json")))
+        self.assertEqual(len(self.requests), 1)
+        slot = json.loads((self.args.out / "slot_000000.json").read_text())
+        self.assertEqual(slot["attempts"], [])
+        self.assertEqual(slot["truncations"][0]["second"], 1)
+        self.assertFalse((self.args.out / "summary.json").exists())
+
+    def test_resume_old_checkpoint_then_length_retry(self):
+        self.args.model = CHAT_IDS[1]
+        with self.assertRaisesRegex(RuntimeError, "max-calls"):
+            run_soclaas.run(self.args)
+        path = self.args.out / "slot_000000.json"
+        legacy = json.loads(path.read_text())
+        del legacy["attempts"][0]["max_tokens"]
+        path.write_text(json.dumps(legacy))
+        original = (self.args.out / "settings.json").read_bytes()
+        self.finishes = iter(["length", "stop"])
+        self.answers = iter(["partial", "now"])
+        self.usage = {"prompt_tokens": 12345, "completion_tokens": 8192,
+                      "completion_tokens_details": {"reasoning_tokens": 8191}}
+        with redirect_stderr(io.StringIO()) as err:
+            run_soclaas.main(["--model", CHAT_IDS[1], "--task", "PNR", "--live", "--resume",
+                              "--data", str(self.args.data), "--out", str(self.args.out), "--max-calls", "2"])
+        self.assertIn("reasoning_tokens=8191", err.getvalue())
+        self.assertEqual([r["max_tokens"] for r in self.requests], [2048, 8192, 16384])
+        self.assertEqual(self.requests[1]["messages"], self.requests[2]["messages"])
+        self.assertEqual(original, (self.args.out / "settings.json").read_bytes())
+        slot = json.loads(path.read_text())
+        self.assertEqual([a["second"] for a in slot["attempts"]], [1, 2])
+        self.assertEqual(slot["truncations"][0]["second"], 2)
+        self.assertNotIn("partial", path.read_text())
+        summary = json.loads((self.args.out / "summary.json").read_text())
+        self.assertEqual(summary["answer_token_limits"], [2048, 16384])
+        self.assertEqual(summary["truncated_calls"], 1)
+        self.assertEqual(summary["completed_calls"], 2)
+
+    def test_glm_retry_exhausted_then_resume(self):
+        self.finish = "length"
+        cmd = ["--model", CHAT_IDS[2], "--task", "PNR", "--live", "--data", str(self.args.data),
+               "--out", str(self.args.out)]
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            run_soclaas.main(cmd)
+        self.assertEqual([r["max_tokens"] for r in self.requests], [8192, 16384])
+        self.assertFalse((self.args.out / "summary.json").exists())
+        self.finish = "stop"
+        self.answers = iter(["now"])
+        run_soclaas.main(cmd + ["--resume", "--max-tokens", "32768"])
+        self.assertEqual(self.requests[-1]["max_tokens"], 32768)
+        self.assertEqual(self.requests[0]["messages"], self.requests[-1]["messages"])
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            run_soclaas.main(cmd + ["--resume", "--reasoning-effort", "low"])
+        self.assertEqual(len(self.requests), 3)
+
+    def test_retry_counts_towards_call_cap(self):
+        self.finishes = iter(["length", "stop"])
+        self.answers = iter(["now", "no"])
+        self.args.max_calls = 2
+        self.args.retry_max_tokens = 4096
+        with redirect_stderr(io.StringIO()), self.assertRaisesRegex(RuntimeError, "max-calls"):
+            run_soclaas.run(self.args)
+        self.assertEqual(len(self.requests), 2)
+        self.assertFalse((self.args.out / "summary.json").exists())
 
     def test_check_does_not_read_annotations(self):
         self.args.check = True
@@ -204,7 +267,7 @@ class SoCLaaSTests(unittest.TestCase):
             run_soclaas.main(["--diagnose", "--model", "qwen4:35b"])
         contents = [r["messages"][0]["content"] for r in self.requests]
         self.assertIsInstance(contents[0], str)
-        self.assertEqual([len(c) - 1 for c in contents[1:]], [1, 64])
+        self.assertEqual([len(c) - 1 for c in contents[1:]], [1, 4])
         self.assertIn("Too many images", err.getvalue())
         self.assertIn("request-123", err.getvalue())
         self.assertIn("messages[0].content", err.getvalue())

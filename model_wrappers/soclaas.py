@@ -20,7 +20,23 @@ IMAGE_COUNTS = (1, 4, 16, 64)
 CONTEXT_SECONDS = 60
 MAX_EDGE = 512
 JPEG_QUALITY = 85
-GENERATION = {"temperature": 0, "max_tokens": 2048}
+REASONING_MODELS = {"deepseek-v4.1-flash", "glm-5.3-flash"}
+
+
+class OutputLengthError(RuntimeError):
+    """A truncated response is never a valid benchmark answer."""
+
+    def __init__(self, response, max_tokens):
+        usage = response.usage
+        details = getattr(usage, "completion_tokens_details", None)
+        self.counts = {
+            "max_tokens": max_tokens,
+            "prompt_tokens": getattr(usage, "prompt_tokens", None),
+            "completion_tokens": getattr(usage, "completion_tokens", None),
+            "reasoning_tokens": getattr(details, "reasoning_tokens", None),
+        }
+        info = ", ".join(f"{k}={v}" for k, v in self.counts.items() if v is not None)
+        super().__init__(f"Incomplete model output (length). {info}.")
 
 
 def detection_prompt(task, question):
@@ -140,15 +156,17 @@ def error_detail(exc, *, synthetic=False):
     return text[:800]
 
 
-def _chat(client, model, prompt, images):
+def _chat(client, model, prompt, images, generation):
     content = [{"type": "image_url", "image_url": {"url": url}} for url in images]
     content.append({"type": "text", "text": prompt})
     response = client.chat.completions.create(
         model=model, messages=[{"role": "user", "content": content if images else prompt}],
-        **GENERATION,
+        **generation,
     )
     if not response.choices or response.choices[0].finish_reason != "stop":
         reason = response.choices[0].finish_reason if response.choices else "no choices"
+        if reason == "length":
+            raise OutputLengthError(response, generation["max_tokens"])
         raise RuntimeError(f"Incomplete model output ({reason}). Check model limits.")
     answer = response.choices[0].message.content
     if not answer or not answer.strip():
@@ -171,7 +189,7 @@ def _grids(images, count):
         yield jpeg_url(sheet, max_edge=1024)
 
 
-def complete(client, model, prompt, images, image_count=FRAME_COUNT):
+def complete(client, model, prompt, images, image_count, generation):
     if len(images) != FRAME_COUNT or image_count not in IMAGE_COUNTS:
         raise ValueError(f"Expected {FRAME_COUNT} frames and a supported image count")
     if image_count != FRAME_COUNT:
@@ -180,19 +198,19 @@ def complete(client, model, prompt, images, image_count=FRAME_COUNT):
         prompt = (f"The 64 frames are in {image_count} chronological image grid(s). "
                   f"Read each {side} by {side} grid left to right, top to bottom. "
                   "The latest frame is at bottom right of the final grid.\n" + prompt)
-    return _chat(client, model, prompt, images)
+    return _chat(client, model, prompt, images, generation)
 
 
-def check_vision(client, model, image_count=FRAME_COUNT, *, diagnose=False):
+def check_vision(client, model, image_count, generation, *, diagnose=False):
     """Exercise a full-size image list without sending any benchmark data."""
     colors = ["red", "green", "blue", "yellow", "black", "white"]
     if diagnose:
         print("Testing text-only chat...", flush=True)
-        _chat(client, model, "Reply with the word OK.", [])
+        _chat(client, model, "Reply with the word OK.", [], generation)
         print("Text accepted. Testing a single image...", flush=True)
         color = random.choice(colors)
         url = jpeg_url(Image.new("RGB", (MAX_EDGE, 384), color))
-        answer = _chat(client, model, "Name the solid color in one word.", [url])
+        answer = _chat(client, model, "Name the solid color in one word.", [url], generation)
         if answer.lower().strip(".") != color:
             raise RuntimeError(f"Single-image check inconclusive. Expected {color}, got {answer[:80]!r}.")
         print(f"Single image passed. Testing 64 frames in {image_count} image(s)...", flush=True)
@@ -201,7 +219,7 @@ def check_vision(client, model, image_count=FRAME_COUNT, *, diagnose=False):
               for color in [first] + ["gray"] * (FRAME_COUNT - 2) + [last]]
     prompt = ("Name the colors of the FIRST and LAST frames in order. "
               "Return only two space-separated words from: " + ", ".join(colors))
-    answer = complete(client, model, prompt, images, image_count)
+    answer = complete(client, model, prompt, images, image_count, generation)
     if answer.lower().strip(".").replace(",", " ").split() != [first, last]:
         raise RuntimeError(f"Image check inconclusive for {model}. Expected "
                            f"'{first} {last}', received {answer[:80]!r}.")
