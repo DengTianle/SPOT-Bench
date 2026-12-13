@@ -146,8 +146,8 @@ See `scripts/` for instructions on running inference and scoring.
 ## Section 5 detection with NUS SoCLaaS
 
 See [Running ABD and PNR on the cluster](docs/soclaas.md) for the 64-frame
-first-match sweep, API checks and T-score@1 with `qwen4:35b` and
-`deepseek-v4.1-flash`.
+first-match sweep, API checks and T-score@1 with SoCLaaS vision models.
+Use `bash scripts/soclaas.sh --list-models` to see the IDs available to your key.
 
 ## Codex CLI detection pilot
 

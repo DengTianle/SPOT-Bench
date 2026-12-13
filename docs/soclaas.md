@@ -1,6 +1,6 @@
 # SPOT-Bench Section 5 on NUS SoCLaaS
 
-This runner evaluates ABD and PNR with `qwen4:35b` and `deepseek-v4.1-flash`.
+This runner evaluates ABD and PNR with SoCLaaS chat models that accept image inputs.
 It implements the [Section 5 first-match sweep and Table 4 metric](https://arxiv.org/html/2604.24317v2#S5).
 The existing `inference.py` and `run_codex.py` streaming experiments are separate.
 
@@ -40,20 +40,27 @@ unset key SOCLAAS_API_KEY
 ```
 
 The [job wrapper](../scripts/soclaas.sh) loads this file on the compute node for
-`--check` or `--live`. The file must be accessible there. An existing
+`--list-models`, `--check`, `--diagnose` or `--live`. The file must be accessible there. An existing
 `SOCLAAS_API_KEY` from a cluster secret manager takes precedence. The wrapper
 sets `SOCLAAS_BASE_URL=https://soclaas-api.comp.nus.edu.sg/v1`. If using Python
 directly, export those two variables yourself. Pass `--model` explicitly to
 override `SOCLAAS_MODEL=default`. Keep keys out of Git, job arguments and logs.
 
-## Check both endpoints
+## Find and test a model
+
+Use the exact ID from [the model catalogue](https://soclaas.comp.nus.edu.sg/guides/api.html).
+Any listed chat model can be selected. Chat support alone does not confirm
+vision support. Test each candidate before running inference. For example, if
+`glm-5.3-flash` appears in the list, use it anywhere you would use a Qwen ID.
 
 ```bash
+bash scripts/soclaas.sh --list-models
+bash scripts/soclaas.sh --model glm-5.3-flash --check
 bash scripts/soclaas.sh --model qwen4:35b --check
 bash scripts/soclaas.sh --model deepseek-v4.1-flash --check
 ```
 
-Each command checks [the model catalogue](https://soclaas.comp.nus.edu.sg/guides/api.html)
+`--list-models` only reads the catalogue. Each `--check` validates the ID
 then sends **one** chat request with 64 synthetic images to test support for
 ordered image inputs. No dataset files are needed. A pass checks the first
 and last colors. Actual frame payloads can be larger. If a model is missing,
@@ -61,6 +68,34 @@ check the IDs enabled for your key. For HTTP 400/413 check the provider's
 image count, context and request size limits. For 401/403 check credentials
 and access. For 429 wait for quota to recover before resuming. The runner
 never substitutes another model or silently drops frames.
+
+### Diagnose a rejected request
+
+```bash
+bash scripts/soclaas.sh --model qwen4:35b --diagnose
+```
+
+This makes up to three synthetic chat requests, stopping at the first failure.
+It prints a sanitized gateway message when available. Live runs suppress
+free-form error messages because they could contain private dataset content.
+
+1. A failure on text alone points to the selected endpoint or chat parameters.
+2. If text works but a single image fails, check the deployment's image support.
+3. If one image passes but 64 fail, inspect the error for image count, context
+   length or payload size limits. Account quota and per-request limits are separate.
+
+Only for case 3, try an **alternative input format** with the same 64 timestamps.
+
+```bash
+bash scripts/soclaas.sh --model qwen4:35b --check --images-per-request 4
+```
+
+Use the same `--images-per-request 4` on the benchmark command with a new output
+directory. Values 16, 4 and 1 group the frames into 2×2, 4×4 and 8×8 grids
+respectively, read left to right then top to bottom. Each grid has a maximum
+long edge of 1024 pixels. The default 64 sends one image per frame. The grid
+format changes spatial detail and prompting, so report grid results separately
+and use matching settings for comparisons. Checkpoints cannot mix formats.
 
 ## Pilot all four combinations
 

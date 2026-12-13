@@ -2,6 +2,7 @@ import base64
 import io
 import json
 import os
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -16,6 +17,8 @@ from PIL import Image
 from evals.first_match import detection_slots, first_match
 from model_wrappers import soclaas
 import run_soclaas
+
+CHAT_IDS = ('qwen4:35b', 'deepseek-v4.1-flash', 'glm-5.3-flash')
 
 
 class FirstMatchTests(unittest.TestCase):
@@ -71,8 +74,9 @@ class SoCLaaSTests(unittest.TestCase):
         self.video = root / "videos/test.mp4"
         make_video(self.video)
         self.args = SimpleNamespace(
-            check=False, data=root, out=root / "results", task="PNR", n=1, seed=42,
-            model=soclaas.MODELS[0], all=False, live=True, max_calls=1, resume=False,
+            check=False, diagnose=False, list_models=False, images_per_request=64,
+            data=root, out=root / "results", task="PNR", n=1, seed=42,
+            model=CHAT_IDS[0], all=False, live=True, max_calls=1, resume=False,
         )
         turn = {"question": "When does it change?", "response_time": 3}
         (root / "pnr.json").write_text(json.dumps({"test": {"turns": [turn]}}))
@@ -95,10 +99,15 @@ class SoCLaaSTests(unittest.TestCase):
         if req.method == "GET":
             self.assertEqual(str(req.url), soclaas.BASE_URL + "/models")
             return httpx.Response(200, json={"object": "list", "data": [
-                {"id": name, "soclaas": {"capabilities": ["chat"]}} for name in soclaas.MODELS
-            ]})
+                {"id": name, "soclaas": {"capabilities": ["chat"]}} for name in CHAT_IDS
+            ] + [{"id": "emb", "soclaas": {"capabilities": ["embeddings"]}}]})
         self.assertEqual(str(req.url), soclaas.BASE_URL + "/chat/completions")
         self.requests.append(json.loads(req.content))
+        if len(self.requests) == getattr(self, "fail_at", None):
+            return httpx.Response(400, headers={"x-request-id": "request-123"}, json={"error": {
+                "message": "Too many images. Bearer fake-credential data:image/jpeg;base64,PRIVATE",
+                "code": "limit", "param": "messages[0].content",
+            }})
         return httpx.Response(200, json={"choices": [{
             "index": 0, "finish_reason": self.finish,
             "message": {"role": "assistant", "content": next(self.answers)},
@@ -128,7 +137,7 @@ class SoCLaaSTests(unittest.TestCase):
         run_soclaas.run(self.args)
         run_soclaas.run(self.args)
         self.assertEqual(len(self.requests), 2)
-        self.assertEqual(self.requests[0]["model"], soclaas.MODELS[0])
+        self.assertEqual(self.requests[0]["model"], CHAT_IDS[0])
         self.assertEqual(len(self.requests[0]["messages"]), 1)
         content = self.requests[0]["messages"][0]["content"]
         self.assertEqual([p["type"] for p in content], ["image_url"] * 64 + ["text"])
@@ -140,7 +149,7 @@ class SoCLaaSTests(unittest.TestCase):
         for path in self.args.out.glob("*.json"):
             self.assertNotIn("fake-credential", path.read_text())
             self.assertNotIn("base64", path.read_text())
-        self.args.model = soclaas.MODELS[1]
+        self.args.model = CHAT_IDS[1]
         with self.assertRaisesRegex(ValueError, "settings"):
             run_soclaas.run(self.args)
 
@@ -149,14 +158,14 @@ class SoCLaaSTests(unittest.TestCase):
                     response_time=[2, 4], ask_time=2)
         (self.args.data / "abd.json").write_text(json.dumps({"test.mp4": {"turns": [turn]}}))
         self.args.task = "ABD"
-        self.args.model = soclaas.MODELS[1]
+        self.args.model = CHAT_IDS[1]
         self.args.max_calls = 10
         self.answers = iter(["start"] * 10)
         run_soclaas.run(self.args)
         summary = json.loads((self.args.out / "summary.json").read_text())
         self.assertEqual(summary["t_score_at_1_pct"], 50)
         self.assertEqual(summary["completed_calls"], 6)
-        self.assertEqual(self.requests[0]["model"], soclaas.MODELS[1])
+        self.assertEqual(self.requests[0]["model"], CHAT_IDS[1])
         self.assertEqual(self.requests[0]["messages"], self.requests[1]["messages"])
 
     def test_truncation_is_not_a_miss(self):
@@ -173,3 +182,53 @@ class SoCLaaSTests(unittest.TestCase):
             run_soclaas.run(self.args)
         self.assertEqual(len(self.requests), 1)
         self.assertFalse(self.args.out.exists())
+
+    def test_catalogue_and_new_model(self):
+        with redirect_stdout(io.StringIO()) as out:
+            run_soclaas.main(["--list-models"])
+        self.assertIn("glm-5.3-flash\tchat", out.getvalue())
+        self.assertFalse(self.requests)
+        for name in ("emb", "unlisted"):
+            with self.assertRaises(ValueError), soclaas.connect(name):
+                self.fail("Invalid model accepted")
+        self.answers = iter(["red blue"])
+        with patch.object(soclaas.random, "sample", return_value=["red", "blue"]):
+            run_soclaas.main(["--model", "glm-5.3-flash", "--check"])
+        self.assertEqual(self.requests[0]["model"], "glm-5.3-flash")
+
+    def test_diagnosis_400_and_redaction(self):
+        self.fail_at = 3
+        self.answers = iter(["OK", "green"])
+        with patch.object(soclaas.random, "choice", return_value="green"), \
+                redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+            run_soclaas.main(["--diagnose", "--model", "qwen4:35b"])
+        contents = [r["messages"][0]["content"] for r in self.requests]
+        self.assertIsInstance(contents[0], str)
+        self.assertEqual([len(c) - 1 for c in contents[1:]], [1, 64])
+        self.assertIn("Too many images", err.getvalue())
+        self.assertIn("request-123", err.getvalue())
+        self.assertIn("messages[0].content", err.getvalue())
+        self.assertNotIn("fake-credential", err.getvalue())
+        self.assertNotIn("PRIVATE", err.getvalue())
+
+    def test_grid_layout_and_resume(self):
+        self.args.images_per_request = 4
+        self.answers = iter(["now"])
+        run_soclaas.run(self.args)
+        content = self.requests[0]["messages"][0]["content"]
+        self.assertEqual(len(content), 5)
+        self.assertIn("4 by 4", content[-1]["text"])
+        self.assertEqual(json.loads((self.args.out / "summary.json").read_text())["images_per_request"], 4)
+        self.args.resume = True
+        self.args.images_per_request = 64
+        with self.assertRaisesRegex(ValueError, "settings"):
+            run_soclaas.run(self.args)
+        frames = [soclaas.jpeg_url(Image.new("RGB", (32, 32), (i * 4,) * 3)) for i in range(64)]
+        for count in [1, 4, 16]:
+            levels = []
+            for url in soclaas._grids(frames, count):
+                with Image.open(io.BytesIO(base64.b64decode(url.split(",")[1]))) as grid:
+                    for y in range(16, grid.height, 32):
+                        for x in range(16, grid.width, 32):
+                            levels.append(grid.getpixel((x, y))[0])
+            self.assertEqual(levels, list(range(0, 256, 4)))

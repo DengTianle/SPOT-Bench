@@ -3,8 +3,10 @@ import base64
 from contextlib import contextmanager
 from fractions import Fraction
 import io
+from math import isqrt
 import os
 import random
+import re
 
 import av
 from openai import OpenAI
@@ -13,8 +15,8 @@ from PIL import Image
 from .qwen_vl import QwenVL
 
 BASE_URL = "https://soclaas-api.comp.nus.edu.sg/v1"
-MODELS = ("qwen4:35b", "deepseek-v4.1-flash")
 FRAME_COUNT = 64
+IMAGE_COUNTS = (1, 4, 16, 64)
 CONTEXT_SECONDS = 60
 MAX_EDGE = 512
 JPEG_QUALITY = 85
@@ -36,8 +38,8 @@ def sample_times(second):
             for i in range(FRAME_COUNT)]
 
 
-def jpeg_url(image):
-    image.thumbnail((MAX_EDGE, MAX_EDGE))
+def jpeg_url(image, max_edge=MAX_EDGE):
+    image.thumbnail((max_edge, max_edge))
     buf = io.BytesIO()
     image.save(buf, format="JPEG", quality=JPEG_QUALITY)
     return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
@@ -86,7 +88,7 @@ def frame_windows(path, ticks):
 
 
 @contextmanager
-def connect(model):
+def connect(model=None):
     key = os.environ.get("SOCLAAS_API_KEY", "").strip()
     if not key:
         raise ValueError("Set SOCLAAS_API_KEY in the job environment")
@@ -94,23 +96,55 @@ def connect(model):
     if url != BASE_URL:
         raise ValueError(f"Expected SOCLAAS_BASE_URL={BASE_URL}")
     with OpenAI(api_key=key, base_url=url, max_retries=0, timeout=300) as client:
-        available = {item.id: item for item in client.models.list()}
-        if model not in available:
-            raise ValueError(f"{model} unavailable to this key. Check GET /v1/models.")
-        metadata = getattr(available[model], "soclaas", None) or {}
-        capabilities = metadata.get("capabilities", [])
-        if capabilities and "chat" not in capabilities:
-            raise ValueError(f"{model} does not advertise chat support")
+        if model:
+            available = catalogue(client)
+            if model not in available:
+                raise ValueError(f"{model} unavailable to this key. Check --list-models.")
+            if available[model] and "chat" not in available[model]:
+                raise ValueError(f"{model} does not advertise chat support")
         yield client
 
 
-def complete(client, model, prompt, images):
-    if len(images) != FRAME_COUNT:
-        raise ValueError(f"Expected {FRAME_COUNT} images")
+def catalogue(client):
+    return {item.id: (getattr(item, "soclaas", None) or {}).get("capabilities") or []
+            for item in client.models.list()}
+
+
+def error_detail(exc, *, synthetic=False):
+    """Show diagnostic fields, never dump a request, response body or headers."""
+    status = getattr(exc, "status_code", None)
+    parts = [f"SoCLaaS {type(exc).__name__} (HTTP {status})"]
+    body = exc.body
+    if isinstance(body, dict):
+        body = body.get("error", body)
+    if isinstance(body, dict):
+        for field in ("code", "type", "param"):
+            value = body.get(field)
+            if value is not None and re.fullmatch(r"[\w.\[\]-]{1,80}", str(value)):
+                parts.append(f"{field}={value}")
+        body = body.get("message") or body.get("detail")
+    if synthetic:
+        if isinstance(body, list):
+            body = " ".join(str(item.get("msg", "")) for item in body[:3] if isinstance(item, dict))
+        if isinstance(body, str) and body.strip():
+            parts.append(" ".join(body.split()))
+    request_id = getattr(exc, "request_id", None)
+    if request_id:
+        parts.append(f"request_id={request_id}")
+    text = " | ".join(parts)
+    key = os.environ.get("SOCLAAS_API_KEY", "").strip()
+    if key:
+        text = text.replace(key, "[key]")
+    text = re.sub(r"(?i)(bearer\s+|clsk_|sk-)[^\s,\x22']+", "[key]", text)
+    text = re.sub(r"(?i)data:image/[^\s\x22']*|[A-Za-z0-9+/=]{80,}", "[image]", text)
+    return text[:800]
+
+
+def _chat(client, model, prompt, images):
     content = [{"type": "image_url", "image_url": {"url": url}} for url in images]
     content.append({"type": "text", "text": prompt})
     response = client.chat.completions.create(
-        model=model, messages=[{"role": "user", "content": content}],
+        model=model, messages=[{"role": "user", "content": content if images else prompt}],
         **GENERATION,
     )
     if not response.choices or response.choices[0].finish_reason != "stop":
@@ -122,15 +156,52 @@ def complete(client, model, prompt, images):
     return answer.strip()
 
 
-def check_vision(client, model):
+def _grids(images, count):
+    """Group consecutive JPEGs into square grids with a 1024 px long edge cap."""
+    side = isqrt(FRAME_COUNT // count)
+    cells = side ** 2
+    for start in range(0, FRAME_COUNT, cells):
+        for i, url in enumerate(images[start:start + cells]):
+            with Image.open(io.BytesIO(base64.b64decode(url.split(",", 1)[1]))) as tile:
+                tile.thumbnail((1024 // side, 1024 // side))
+                if i == 0:
+                    w, h = tile.size
+                    sheet = Image.new("RGB", (w * side, h * side))
+                sheet.paste(tile, ((i % side) * w, (i // side) * h))
+        yield jpeg_url(sheet, max_edge=1024)
+
+
+def complete(client, model, prompt, images, image_count=FRAME_COUNT):
+    if len(images) != FRAME_COUNT or image_count not in IMAGE_COUNTS:
+        raise ValueError(f"Expected {FRAME_COUNT} frames and a supported image count")
+    if image_count != FRAME_COUNT:
+        side = isqrt(FRAME_COUNT // image_count)
+        images = list(_grids(images, image_count))
+        prompt = (f"The 64 frames are in {image_count} chronological image grid(s). "
+                  f"Read each {side} by {side} grid left to right, top to bottom. "
+                  "The latest frame is at bottom right of the final grid.\n" + prompt)
+    return _chat(client, model, prompt, images)
+
+
+def check_vision(client, model, image_count=FRAME_COUNT, *, diagnose=False):
     """Exercise a full-size image list without sending any benchmark data."""
     colors = ["red", "green", "blue", "yellow", "black", "white"]
+    if diagnose:
+        print("Testing text-only chat...", flush=True)
+        _chat(client, model, "Reply with the word OK.", [])
+        print("Text accepted. Testing a single image...", flush=True)
+        color = random.choice(colors)
+        url = jpeg_url(Image.new("RGB", (MAX_EDGE, 384), color))
+        answer = _chat(client, model, "Name the solid color in one word.", [url])
+        if answer.lower().strip(".") != color:
+            raise RuntimeError(f"Single-image check inconclusive. Expected {color}, got {answer[:80]!r}.")
+        print(f"Single image passed. Testing 64 frames in {image_count} image(s)...", flush=True)
     first, last = random.sample(colors, 2)
     images = [jpeg_url(Image.new("RGB", (MAX_EDGE, 384), color))
               for color in [first] + ["gray"] * (FRAME_COUNT - 2) + [last]]
-    prompt = ("Name the colors of the FIRST and LAST images in order. "
+    prompt = ("Name the colors of the FIRST and LAST frames in order. "
               "Return only two space-separated words from: " + ", ".join(colors))
-    answer = complete(client, model, prompt, images)
+    answer = complete(client, model, prompt, images, image_count)
     if answer.lower().strip(".").replace(",", " ").split() != [first, last]:
         raise RuntimeError(f"Image check inconclusive for {model}. Expected "
                            f"'{first} {last}', received {answer[:80]!r}.")
