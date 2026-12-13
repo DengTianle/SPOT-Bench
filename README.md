@@ -143,6 +143,12 @@ pip install "transformers>=4.57,<5" accelerate qwen-vl-utils decord tqdm pillow 
 
 See `scripts/` for instructions on running inference and scoring.
 
+## Section 5 detection with NUS SoCLaaS
+
+See [Running ABD and PNR on the cluster](docs/soclaas.md) for the 64-frame
+first-match sweep, API checks and T-score@1 with `qwen4:35b` and
+`deepseek-v4.1-flash`.
+
 ## Codex CLI detection pilot
 
 See [Running PNR and ABD with a ChatGPT plan](docs/codex-plan.md) for setup, offline call estimates and scoring with `run_codex.py`.

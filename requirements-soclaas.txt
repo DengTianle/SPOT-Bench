@@ -1,0 +1,5 @@
+av>=13
+numpy
+openai>=1.60,<3
+pillow
+tqdm
