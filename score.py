@@ -31,7 +31,7 @@ def args_parser():
         "--model",
         type=str,
         required=True,
-        choices=MODELS,
+        choices=[*MODELS, "Codex"],  # run_codex.py handles plan authentication and call limits
         help="Registered Model name.",
     )
     parser.add_argument(

@@ -7,13 +7,8 @@ import re
 from collections import defaultdict, deque
 from typing import Any, Dict, List
 
-import torch
-import decord
-
 import numpy as np
 from PIL import Image
-from qwen_vl_utils import process_vision_info
-from transformers import AutoModelForVision2Seq, AutoProcessor
 
 from .base_model import ModelStreaming
 from .utils import GenerationTimer, frames_to_base64_images
@@ -60,6 +55,8 @@ class QwenVL(ModelStreaming):
         )
 
     def _model_init(self):
+        import torch
+        from transformers import AutoModelForVision2Seq, AutoProcessor
         model_path = getattr(self.args, "model_path", None) or QWEN_VARIANTS[self.version]
         try:
             self.model = AutoModelForVision2Seq.from_pretrained(
@@ -456,6 +453,8 @@ Your response should sound like a real-time verbal cue.
         ]
 
     def _generate_response(self, prompt: str, frames: List[np.ndarray]) -> str:
+        import torch
+        from qwen_vl_utils import process_vision_info
         messages = self._build_messages(prompt, frames)
         text = self.processor.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=True
@@ -492,15 +491,25 @@ Your response should sound like a real-time verbal cue.
             trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False
         )[0].strip()
 
+    def _open_video(self, path):
+        import decord
+        try:
+            return decord.VideoReader(path, num_threads=2)
+        except Exception as e:
+            print(f"[QwenVL] Failed to read video {path}: {e}")
+            return None
+
+    def _timer(self):
+        import torch
+        return GenerationTimer(torch)
+
     def inference(self, video_path: str, turns: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         if not os.path.exists(video_path):
             print(f"[QwenVL] Missing video: {video_path}")
             return []
 
-        try:
-            frames = decord.VideoReader(video_path, num_threads=2)
-        except Exception as e:
-            print(f"[QwenVL] Failed to read video {video_path}: {e}")
+        frames = self._open_video(video_path)
+        if frames is None:
             return []
 
         total_frames = int(len(frames))
@@ -551,7 +560,7 @@ Your response should sound like a real-time verbal cue.
 
             active_now = list(active)
             prompt = self._build_prompt(task, active_now)
-            timer = GenerationTimer(torch).start()
+            timer = self._timer().start()
             try:
                 response = self._generate_response(prompt, list(recent_frames))
             except Exception as e:

@@ -143,6 +143,10 @@ pip install "transformers>=4.57,<5" accelerate qwen-vl-utils decord tqdm pillow 
 
 See `scripts/` for instructions on running inference and scoring.
 
+## Codex CLI detection pilot
+
+See [Running PNR and ABD with a ChatGPT plan](docs/codex-plan.md) for setup, offline call estimates and scoring with `run_codex.py`.
+
 ## Adding a model
 
 This repo is designed to be model-agnostic: annotations, evaluation metrics, and model wrappers are fully decoupled.
