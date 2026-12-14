@@ -1,6 +1,7 @@
 """Run one SPOT-Bench Section 5 detection experiment. Offline by default."""
 import argparse
 from dataclasses import asdict
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -9,7 +10,7 @@ import random
 import sys
 import time
 
-from openai import APIError
+from openai import APIConnectionError, APIError
 
 from evals.config import TASK_TIME_CONFIG
 from evals.first_match import detection_slots, first_match
@@ -67,7 +68,7 @@ def plan(args):
     decisions = sum(len(s.ticks) for s in slots)
     print(f"{args.model} {args.task}: {len(ids)} videos, {len(slots)} slots, "
           f"at most {decisions} decisions, "
-          f"{decisions * (2 if args.retry_max_tokens else 1)} chat calls including retries",
+          f"{decisions * (1 + bool(args.retry_max_tokens) + args.transient_retries)} chat calls including retries",
           flush=True)
     if len(ids) <= 10:
         print("Videos:", *ids)
@@ -77,24 +78,47 @@ def plan(args):
     return slots, settings
 
 
-def request_answer(client, args, prompt, images, remaining, on_truncation):
-    """Retry only a length stop, on the same tick and within the job's call cap."""
-    limits = [args.max_tokens]
-    if args.retry_max_tokens:
-        limits.append(args.retry_max_tokens)
-    for i, limit in enumerate(limits):
+def request_answer(client, args, prompt, images, remaining, record, checkpoint, second):
+    """Every attempt consumes one call. Only a complete answer advances the sweep."""
+    limit = args.max_tokens
+    transient_retries = 0
+    started = time.monotonic()
+    for used in range(1, remaining + 1):
         generation = dict(generation_options(args), max_tokens=limit)
+        before = time.monotonic()
+        event = {"second": second, "max_tokens": limit,
+                 "started_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds")}
         try:
-            answer = complete(client, args.model, prompt, images, args.images_per_request, generation)
-            return answer, limit, i + 1
+            result = complete(client, args.model, prompt, images, args.images_per_request,
+                              generation, save_reasoning=args.save_reasoning)
         except OutputLengthError as exc:
-            on_truncation(exc.counts)
-            if i + 1 == len(limits) or i + 1 >= remaining:
-                hint = ("Reached --max-calls." if i + 1 >= remaining
+            event.update(exc.counts, request_s=round(time.monotonic() - before, 4))
+            record.setdefault("truncations", []).append(event)
+            write_json(checkpoint, record)
+            if limit >= args.retry_max_tokens or used == remaining:
+                hint = ("Reached --max-calls." if used == remaining
                         else "Check the context limit or increase --max-tokens.")
                 raise RuntimeError(f"{exc} {hint} Continue with --live --resume.") from None
-            print(f"{exc} Retrying the same tick with max_tokens={limits[i + 1]}.",
-                  file=sys.stderr, flush=True)
+            limit = args.retry_max_tokens
+            print(f"{exc} Retrying {second}s with max_tokens={limit}.", file=sys.stderr, flush=True)
+        except APIError as exc:
+            status = getattr(exc, "status_code", None)
+            event.update(error=type(exc).__name__, http_status=status,
+                         request_id=getattr(exc, "request_id", None),
+                         request_s=round(time.monotonic() - before, 4))
+            record.setdefault("api_errors", []).append(event)
+            write_json(checkpoint, record)
+            transient = isinstance(exc, APIConnectionError) or status in (408, 500, 502, 503, 504)
+            if not transient or transient_retries >= args.transient_retries or used == remaining:
+                raise
+            delay = min(60, 5 * 2 ** transient_retries)
+            transient_retries += 1
+            print(f"{error_detail(exc)}. Retrying {second}s after {delay}s.", file=sys.stderr, flush=True)
+            time.sleep(delay)
+        else:
+            end = time.monotonic()
+            event.update(result, request_s=round(end - before, 4), latency_s=round(end - started, 4))
+            return event, used
 
 
 def run(args):
@@ -104,9 +128,10 @@ def run(args):
                 print(name, ", ".join(capabilities) or "unspecified", sep="\t")
         return
     print(f"{FRAME_COUNT} frames in {args.images_per_request} images, "
-          f"max_tokens={args.max_tokens}", flush=True)
+          f"max_tokens={args.max_tokens}, reasoning_effort={args.reasoning_effort or 'provider default'}, "
+          f"timeout={args.timeout}s", flush=True)
     if args.check or args.diagnose:
-        with connect(args.model) as client:
+        with connect(args.model, timeout=args.timeout) as client:
             check_vision(client, args.model, args.images_per_request, generation_options(args),
                          diagnose=args.diagnose)
         print(f"{args.model}: 64-frame check passed ({args.images_per_request} images)")
@@ -134,8 +159,9 @@ def run(args):
     scores = []
     total_attempts = 0
     total_truncations = 0
+    total_api_errors = 0
     token_limits = set()
-    with connect(args.model) as client:
+    with connect(args.model, timeout=args.timeout) as client:
         for index, slot in enumerate(slots):
             checkpoint = args.out / f"slot_{index:06d}.json"
             record = (json.loads(checkpoint.read_text()) if checkpoint.exists()
@@ -152,17 +178,12 @@ def run(args):
                     if calls >= args.max_calls:
                         break
 
-                    def record_truncation(counts):
-                        record.setdefault("truncations", []).append({"second": second, **counts})
-                        write_json(checkpoint, record)
-
-                    start = time.monotonic()
-                    answer, limit, used = request_answer(
-                        client, args, prompt, windows[second], args.max_calls - calls, record_truncation
+                    attempt, used = request_answer(
+                        client, args, prompt, windows[second], args.max_calls - calls,
+                        record, checkpoint, second,
                     )
                     calls += used
-                    attempts.append({"second": second, "answer": answer, "max_tokens": limit,
-                                     "latency_s": round(time.monotonic() - start, 4)})
+                    attempts.append(attempt)
                     score = first_match(args.task, slot, attempts)
                     record["score"] = score
                     write_json(checkpoint, record)
@@ -176,6 +197,7 @@ def run(args):
                 raise RuntimeError("Reached --max-calls. Continue with --live --resume.")
             scores.append(score)
             total_attempts += len(attempts)
+            total_api_errors += len(record.get("api_errors", []))
             total_truncations += len(record.get("truncations", []))
             token_limits.update(a.get("max_tokens", initial_limit) for a in attempts)
 
@@ -183,6 +205,7 @@ def run(args):
         "task": args.task, "model": args.model, "videos": len(settings["videos"]),
         "protocol": settings["protocol"], "images_per_request": args.images_per_request,
         "slots": len(scores), "matched": sum(s > 0 for s in scores),
+        "api_errors": total_api_errors, "reasoning_effort": args.reasoning_effort,
         "truncated_calls": total_truncations, "answer_token_limits": sorted(token_limits),
         "completed_calls": total_attempts, "t_score_at_1_pct": 100 * sum(scores) / len(scores),
     }
@@ -198,8 +221,13 @@ def main(argv=None):
                         help="default 4 grids for qwen4:35b, otherwise 64 separate images")
     parser.add_argument("--max-tokens", type=int, help="output token cap, including reasoning")
     parser.add_argument("--retry-max-tokens", type=int, help="one larger live length retry, 0 disables")
-    parser.add_argument("--reasoning-effort", choices=["low", "high", "max"],
+    parser.add_argument("--reasoning-effort", choices=["none", "low", "high", "max"],
                         help="optional provider setting, must match when resuming")
+    parser.add_argument("--timeout", type=int, default=330, help="SDK timeout in seconds (default 330)")
+    parser.add_argument("--transient-retries", type=int, default=0,
+                        help="extra live retries per tick on connection errors and temporary 5xx (default 0)")
+    parser.add_argument("--save-reasoning", action="store_true",
+                        help="save provider-returned reasoning_content with successful answers")
     parser.add_argument("--task", type=str.upper, choices=["ABD", "PNR"])
     parser.add_argument("--data", type=Path, default=Path("data"))
     subset = parser.add_mutually_exclusive_group()
@@ -217,6 +245,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not args.list_models and (not args.model or not args.model.strip()):
         parser.error("Choose --model or set SOCLAAS_MODEL. See --list-models.")
+    if args.timeout < 1 or args.transient_retries < 0:
+        parser.error("--timeout must be positive and --transient-retries nonnegative")
+    if args.model == "glm-5.3-flash" and args.reasoning_effort == "none":
+        parser.error("GLM-5.3-Flash requires thinking. Use --reasoning-effort low.")
     if args.images_per_request is None:
         args.images_per_request = 4 if args.model == "qwen4:35b" else FRAME_COUNT
     if args.max_tokens is None:
@@ -237,7 +269,7 @@ def main(argv=None):
     except APIError as exc:
         detail = error_detail(exc, synthetic=args.check or args.diagnose)
         if args.live:
-            detail += ". Run --diagnose with the same model and image count for more detail."
+            detail += ". Use --resume to continue from the first unanswered tick."
         parser.exit(1, detail + "\n")
     except (ValueError, OSError, RuntimeError) as exc:
         parser.exit(1, f"{exc}\n")

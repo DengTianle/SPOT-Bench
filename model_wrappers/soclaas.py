@@ -23,18 +23,24 @@ JPEG_QUALITY = 85
 REASONING_MODELS = {"deepseek-v4.1-flash", "glm-5.3-flash"}
 
 
+def token_counts(response):
+    """Keep absent provider metrics distinct from zero, including cache misses."""
+    usage = response.usage
+    prompt = getattr(usage, "prompt_tokens_details", None)
+    completion = getattr(usage, "completion_tokens_details", None)
+    return {
+        "prompt_tokens": getattr(usage, "prompt_tokens", None),
+        "cached_tokens": getattr(prompt, "cached_tokens", getattr(usage, "prompt_cache_hit_tokens", None)),
+        "completion_tokens": getattr(usage, "completion_tokens", None),
+        "reasoning_tokens": getattr(completion, "reasoning_tokens", getattr(usage, "reasoning_tokens", None)),
+    }
+
+
 class OutputLengthError(RuntimeError):
     """A truncated response is never a valid benchmark answer."""
 
     def __init__(self, response, max_tokens):
-        usage = response.usage
-        details = getattr(usage, "completion_tokens_details", None)
-        self.counts = {
-            "max_tokens": max_tokens,
-            "prompt_tokens": getattr(usage, "prompt_tokens", None),
-            "completion_tokens": getattr(usage, "completion_tokens", None),
-            "reasoning_tokens": getattr(details, "reasoning_tokens", None),
-        }
+        self.counts = {"max_tokens": max_tokens, **token_counts(response)}
         info = ", ".join(f"{k}={v}" for k, v in self.counts.items() if v is not None)
         super().__init__(f"Incomplete model output (length). {info}.")
 
@@ -104,14 +110,14 @@ def frame_windows(path, ticks):
 
 
 @contextmanager
-def connect(model=None):
+def connect(model=None, *, timeout=330):
     key = os.environ.get("SOCLAAS_API_KEY", "").strip()
     if not key:
         raise ValueError("Set SOCLAAS_API_KEY in the job environment")
     url = os.environ.get("SOCLAAS_BASE_URL", BASE_URL).rstrip("/")
     if url != BASE_URL:
         raise ValueError(f"Expected SOCLAAS_BASE_URL={BASE_URL}")
-    with OpenAI(api_key=key, base_url=url, max_retries=0, timeout=300) as client:
+    with OpenAI(api_key=key, base_url=url, max_retries=0, timeout=timeout) as client:
         if model:
             available = catalogue(client)
             if model not in available:
@@ -129,7 +135,8 @@ def catalogue(client):
 def error_detail(exc, *, synthetic=False):
     """Show diagnostic fields, never dump a request, response body or headers."""
     status = getattr(exc, "status_code", None)
-    parts = [f"SoCLaaS {type(exc).__name__} (HTTP {status})"]
+    status_text = f"HTTP {status}" if status is not None else "no HTTP response"
+    parts = [f"SoCLaaS {type(exc).__name__} ({status_text})"]
     body = exc.body
     if isinstance(body, dict):
         body = body.get("error", body)
@@ -171,7 +178,7 @@ def _chat(client, model, prompt, images, generation):
     answer = response.choices[0].message.content
     if not answer or not answer.strip():
         raise RuntimeError("Empty model output. Check image support and reasoning limits.")
-    return answer.strip()
+    return response
 
 
 def _grids(images, count):
@@ -189,7 +196,7 @@ def _grids(images, count):
         yield jpeg_url(sheet, max_edge=1024)
 
 
-def complete(client, model, prompt, images, image_count, generation):
+def complete(client, model, prompt, images, image_count, generation, *, save_reasoning=False):
     if len(images) != FRAME_COUNT or image_count not in IMAGE_COUNTS:
         raise ValueError(f"Expected {FRAME_COUNT} frames and a supported image count")
     if image_count != FRAME_COUNT:
@@ -198,7 +205,18 @@ def complete(client, model, prompt, images, image_count, generation):
         prompt = (f"The 64 frames are in {image_count} chronological image grid(s). "
                   f"Read each {side} by {side} grid left to right, top to bottom. "
                   "The latest frame is at bottom right of the final grid.\n" + prompt)
-    return _chat(client, model, prompt, images, generation)
+    response = _chat(client, model, prompt, images, generation)
+    message = response.choices[0].message
+    result = {"answer": message.content.strip(), **token_counts(response),
+              "request_id": getattr(response, "_request_id", None)}
+    # Only the optional text field explicitly returned by the provider.
+    # Unlike the final answer, this field is never used for scoring.
+    reasoning = getattr(message, "reasoning_content", None)
+    if isinstance(reasoning, str):
+        result["reasoning_chars"] = len(reasoning)
+        if save_reasoning:
+            result["reasoning_content"] = reasoning
+    return result
 
 
 def check_vision(client, model, image_count, generation, *, diagnose=False):
@@ -210,7 +228,8 @@ def check_vision(client, model, image_count, generation, *, diagnose=False):
         print("Text accepted. Testing a single image...", flush=True)
         color = random.choice(colors)
         url = jpeg_url(Image.new("RGB", (MAX_EDGE, 384), color))
-        answer = _chat(client, model, "Name the solid color in one word.", [url], generation)
+        response = _chat(client, model, "Name the solid color in one word.", [url], generation)
+        answer = response.choices[0].message.content.strip()
         if answer.lower().strip(".") != color:
             raise RuntimeError(f"Single-image check inconclusive. Expected {color}, got {answer[:80]!r}.")
         print(f"Single image passed. Testing 64 frames in {image_count} image(s)...", flush=True)
@@ -219,7 +238,9 @@ def check_vision(client, model, image_count, generation, *, diagnose=False):
               for color in [first] + ["gray"] * (FRAME_COUNT - 2) + [last]]
     prompt = ("Name the colors of the FIRST and LAST frames in order. "
               "Return only two space-separated words from: " + ", ".join(colors))
-    answer = complete(client, model, prompt, images, image_count, generation)
+    result = complete(client, model, prompt, images, image_count, generation)
+    print("Reported tokens:", {k: v for k, v in result.items() if k.endswith("_tokens")})
+    answer = result["answer"]
     if answer.lower().strip(".").replace(",", " ").split() != [first, last]:
         raise RuntimeError(f"Image check inconclusive for {model}. Expected "
                            f"'{first} {last}', received {answer[:80]!r}.")

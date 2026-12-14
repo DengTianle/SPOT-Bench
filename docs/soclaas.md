@@ -100,26 +100,94 @@ long edge of 1024 pixels. All other IDs default to 64 separate images. The grid
 format changes spatial detail and prompting, so report grid results separately
 and use matching settings for comparisons. Checkpoints cannot mix formats.
 
-## Resume a pilot after a length stop
+## Read progress and inspect long calls
+
+A **slot** is one annotated response, such as one action onset or one action
+end. A **tick** is an eligible integer second within that slot. Each tick gets
+one independent 64-frame request. The first matching label ends the slot. Its
+timeliness is the slot score. The runner reports cumulative chat calls since
+the current invocation began, including retries. It excludes model discovery
+and work saved by previous jobs. For example, a counter rising from 5 to 6
+means the next slot used one new request. A printed slot number is one-based,
+so slot 1 is stored in `slot_000000.json`.
+
+Inspect any run offline, including incomplete or older checkpoints.
+
+```bash
+out=results/pilot/deepseek-v4.1-flash/ABD
+python3 scripts/inspect_soclaas.py "$out" --sort latency --top 10
+python3 scripts/inspect_soclaas.py "$out" --sort tokens --top 2 --full
+python3 scripts/inspect_soclaas.py "$out" --slot 1 --full
+```
+
+The table shows the video second, elapsed wall time, available token counts,
+final answer length in characters and an answer preview or failure. A dash
+means unavailable. The `--full` view includes the video ID and all saved fields
+of the selected events. Older answers have end-to-end latency only, which can
+include retries. New entries include UTC start time, individual request duration
+and token usage when supplied. Failed requests and length stops are separate
+from scored answers.
+
+New runs store final answers by default. If your deployment explicitly returns
+`reasoning_content`, its character count is saved when present. Use
+`--save-reasoning` only when you want to retain that additional text in private
+checkpoints for successful answers. It may be large and sensitive. This flag
+cannot recover old responses or make the provider return additional fields.
+Only the final answer is scored.
+
+## Reasoning and timeouts
+
+Try the following on the cluster before starting a fresh low-effort comparison.
+The check reports usage when available. A successful request confirms the
+gateway accepted the payload. It does not establish that the backend honored
+the effort setting.
+
+```bash
+for model in glm-5.3-flash deepseek-v4.1-flash; do
+    bash scripts/soclaas.sh --model "$model" --reasoning-effort low --check
+done
+bash scripts/soclaas.sh --model deepseek-v4.1-flash --task ABD --n 4 \
+    --reasoning-effort low --max-tokens 16384 --transient-retries 1 \
+    --max-calls 200 --live --out results/low/deepseek-v4.1-flash/ABD
+```
+
+For DeepSeek you can also test `--reasoning-effort none`. GLM-5.3-Flash
+requires thinking. The default omits this parameter. A large `--max-tokens`
+only requests a higher output ceiling. It cannot extend a gateway deadline.
+Keep effort and visual settings fixed within each experiment.
+
+The SDK timeout is configurable with `--timeout` (330 seconds by default).
+This allows a gateway error near 300 seconds to reach the client. It does not
+extend the server timeout. Set `--transient-retries 1` for one extra live attempt
+per tick on a connection error, timeout, or HTTP 408/500/502/503/504. The first
+retry waits 5 seconds, doubling up to 60 seconds on subsequent failures.
+The default is zero because a timed-out request may still consume quota.
+Every attempt counts toward `--max-calls`. An unresolved failure leaves the
+tick unanswered and exits for later resume.
+
+## Resume a pilot after a length stop or timeout
 
 Keep the original output directory intact. `settings.json` describes the initial
 run. A `slot_*.json` can represent a partially evaluated event. Only
 `summary.json` indicates completion. From the same project root, resume the
-existing one-video pilots with the same data path, seed, task and input format.
+existing four-video pilots with the same data path, seed, task and input format.
+Adjust `--n` and `out` to match your run. Add the original `--reasoning-effort`
+if you set it. Start a fresh directory to change effort.
 
 ```bash
 for model in deepseek-v4.1-flash glm-5.3-flash; do
     for task in ABD PNR; do
         out="results/pilot/$model/$task"
         if [[ -f "$out/settings.json" && ! -f "$out/summary.json" ]]; then
-            bash scripts/soclaas.sh --model "$model" --task "$task" --n 1 \
-                --live --resume --max-calls 50 --out "$out"
+            bash scripts/soclaas.sh --model "$model" --task "$task" --n 4 \
+                --max-tokens 16384 --transient-retries 1 \
+                --live --resume --max-calls 200 --out "$out"
         fi
     done
 done
 ```
 
-The two IDs above now default to `--max-tokens 8192`. Live inference retries
+Without an explicit cap the two IDs above default to `--max-tokens 8192`. Live inference retries
 a `length` stop once at the same second with `--retry-max-tokens 16384` if the
 call budget allows. A primary cap of 16384 or higher disables the default retry.
 Other IDs default to 2048 and no retry. Pass a larger retry limit explicitly to
@@ -177,7 +245,7 @@ sbatch --cpus-per-task=2 --mem=4G --time=02:00:00 scripts/soclaas.sh \
 ```
 
 The cap (default 50) applies to live chat requests per invocation, including
-length retries. The model list request is separate. SDK retries are disabled. Reaching the cap with work left
+length and transient retries. The model list request is separate. SDK retries are disabled. Reaching the cap with work left
 exits nonzero. After a time limit, API error or budget stop, run the same
 command with `--resume` appended. Completed answers are checkpointed after
 each call. An interrupted request without a saved answer can be repeated.

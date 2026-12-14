@@ -17,6 +17,7 @@ from PIL import Image
 from evals.first_match import detection_slots, first_match
 from model_wrappers import soclaas
 import run_soclaas
+from scripts import inspect_soclaas
 
 CHAT_IDS = ('qwen4:35b', 'deepseek-v4.1-flash', 'glm-5.3-flash')
 
@@ -76,6 +77,7 @@ class SoCLaaSTests(unittest.TestCase):
         self.args = SimpleNamespace(
             check=False, diagnose=False, list_models=False, images_per_request=64,
             max_tokens=2048, retry_max_tokens=0, reasoning_effort=None,
+            transient_retries=0, timeout=330, save_reasoning=False,
             data=root, out=root / "results", task="PNR", n=1, seed=42,
             model=CHAT_IDS[0], all=False, live=True, max_calls=1, resume=False,
         )
@@ -105,14 +107,17 @@ class SoCLaaSTests(unittest.TestCase):
         self.assertEqual(str(req.url), soclaas.BASE_URL + "/chat/completions")
         self.requests.append(json.loads(req.content))
         if len(self.requests) == getattr(self, "fail_at", None):
-            return httpx.Response(400, headers={"x-request-id": "request-123"}, json={"error": {
+            if getattr(self, "timeout", False):
+                raise httpx.ReadTimeout("timeout", request=req)
+            return httpx.Response(getattr(self, "failure_code", 400), headers={"x-request-id": "request-123"}, json={"error": {
                 "message": "Too many images. Bearer fake-credential data:image/jpeg;base64,PRIVATE",
                 "code": "limit", "param": "messages[0].content",
             }})
         reason = next(self.finishes) if hasattr(self, "finishes") else self.finish
         return httpx.Response(200, json={"usage": getattr(self, "usage", None), "choices": [{
             "index": 0, "finish_reason": reason,
-            "message": {"role": "assistant", "content": next(self.answers)},
+            "message": {"role": "assistant", "content": next(self.answers),
+                        "reasoning_content": "extra provider field"},
         }]})
 
     def test_decode_is_causal(self):
@@ -295,3 +300,84 @@ class SoCLaaSTests(unittest.TestCase):
                         for x in range(16, grid.width, 32):
                             levels.append(grid.getpixel((x, y))[0])
             self.assertEqual(levels, list(range(0, 256, 4)))
+
+    def test_account_usage_and_opt_in_provider_output(self):
+        self.usage = {"prompt_tokens": 12678, "completion_tokens": 12089,
+                      "prompt_tokens_details": {"cached_tokens": 0},
+                      "completion_tokens_details": {"reasoning_tokens": 12088}}
+        self.args.max_calls = 2
+        self.args.reasoning_effort = "low"
+        run_soclaas.run(self.args)
+        path = self.args.out / "slot_000000.json"
+        item = json.loads(path.read_text())["attempts"][0]
+        self.assertEqual(self.requests[0]["reasoning_effort"], "low")
+        self.assertEqual(item["answer"], "no")
+        self.assertEqual(item["reasoning_tokens"], 12088)
+        self.assertEqual(item["completion_tokens"], 12089)
+        self.assertEqual(item["cached_tokens"], 0)
+        self.assertNotIn("extra provider field", path.read_text())
+        self.args.out = self.args.data / "saved"
+        self.args.model = CHAT_IDS[1]
+        self.args.save_reasoning = True
+        self.args.reasoning_effort = "none"
+        self.answers = iter(["now"])
+        run_soclaas.run(self.args)
+        self.assertEqual(self.requests[-1]["reasoning_effort"], "none")
+        with redirect_stdout(io.StringIO()) as out:
+            inspect_soclaas.main([str(self.args.out), "--sort", "tokens", "--full"])
+        self.assertEqual(json.loads(out.getvalue())[0]["reasoning_content"], "extra provider field")
+
+    def test_temporary_gateway_error_then_same_tick(self):
+        self.args.transient_retries = 1
+        self.args.max_calls = 2
+        self.fail_at = 1
+        self.failure_code = 502
+        self.answers = iter(["now"])
+        with patch("run_soclaas.time.sleep") as delay, redirect_stderr(io.StringIO()):
+            run_soclaas.run(self.args)
+        delay.assert_called_once_with(5)
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(self.requests[0], self.requests[1])
+        row = json.loads((self.args.out / "slot_000000.json").read_text())
+        self.assertEqual(row["api_errors"][0]["http_status"], 502)
+        self.assertEqual(row["api_errors"][0]["second"], row["attempts"][0]["second"])
+        self.assertNotIn("fake-credential", str(row))
+        self.assertEqual(len(row["attempts"]), 1)
+
+    def test_timeout_exhausts_budget_and_resumes(self):
+        self.args.transient_retries = 1
+        self.fail_at = 1
+        self.timeout = True
+        with self.assertRaises(run_soclaas.APIConnectionError):
+            run_soclaas.run(self.args)
+        self.assertFalse((self.args.out / "summary.json").exists())
+        self.assertEqual(len(self.requests), 1)
+        self.args.resume = True
+        self.answers = iter(["now"])
+        run_soclaas.run(self.args)
+        self.assertEqual(self.requests[0], self.requests[1])
+        summary = json.loads((self.args.out / "summary.json").read_text())
+        self.assertEqual(summary["api_errors"], 1)
+        self.assertEqual(summary["completed_calls"], 1)
+
+    def test_no_retry_for_bad_request(self):
+        self.fail_at = 1
+        self.args.max_calls = 4
+        self.args.transient_retries = 2
+        with self.assertRaises(run_soclaas.APIError):
+            run_soclaas.run(self.args)
+        self.assertEqual(len(self.requests), 1)
+
+    def test_inspect_legacy_latency(self):
+        self.args.out.mkdir()
+        (self.args.out / "slot_000002.json").write_text(json.dumps({
+            "video": "demo", "attempts": [
+                {"second": 20, "answer": "no", "latency_s": 3},
+                {"second": 21, "answer": "now", "latency_s": 89.88},
+            ]}))
+        with redirect_stdout(io.StringIO()) as out:
+            inspect_soclaas.main([str(self.args.out), "--slot", "3", "--top", "1", "--full"])
+        row, = json.loads(out.getvalue())
+        self.assertEqual(row["slot"], 3)
+        self.assertEqual(row["answer"], "now")
+        self.assertEqual(row["elapsed"], 89.88)
