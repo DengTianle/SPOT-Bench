@@ -1,4 +1,4 @@
-"""Independent, plan-authenticated Codex calls for the QwenVL sliding window."""
+"""Plan-authenticated Codex CLI transport and the QwenVL streaming adapter."""
 from fractions import Fraction
 import json
 import os
@@ -105,23 +105,58 @@ class FFmpegReader:
         self.proc.communicate()
 
 
+class CodexCLI:
+    """Run a fresh, tool-free turn for each ordered set of images."""
+
+    def __init__(self, args):
+        self.args = args
+        self.calls = 0
+        self.env = os.environ.copy()
+        for key in list(self.env):
+            if (key.startswith(("OPENAI_", "AZURE_OPENAI_", "HF_TOKEN"))
+                    or key in ("CODEX_API_KEY", "SOCLAAS_API_KEY")):
+                self.env.pop(key)
+        with tempfile.TemporaryDirectory() as wd:
+            status = subprocess.run(["codex", "login", "status"], cwd=wd,
+                                    env=self.env, text=True, capture_output=True)
+            if status.returncode or "logged in using chatgpt" not in (status.stdout + status.stderr).lower():
+                raise RuntimeError("ChatGPT login required. Check codex login status.")
+            print(subprocess.check_output(["codex", "--version"], cwd=wd, env=self.env, text=True))
+
+    def complete(self, prompt, images, *, streaming=False):
+        if self.calls >= self.args.max_calls:
+            raise RuntimeError("Reached --max-calls")
+        with tempfile.TemporaryDirectory(prefix="spot-") as wd:
+            cmd = ["codex", "exec", "--ignore-user-config", "--ephemeral", "--json",
+                   "--sandbox", "read-only", "--skip-git-repo-check", "-m", self.args.model,
+                   "-c", f'model_reasoning_effort="{self.args.reasoning_effort}"',
+                   "-c", 'web_search="disabled"']
+            for i, image in enumerate(images):
+                if streaming:
+                    path = Path(wd) / f"{i:02d}.png"
+                    Image.fromarray(image).save(path)
+                else:
+                    # Section 5 JPEGs are already encoded at the benchmark quality.
+                    path = Path(wd) / f"{i:02d}.jpg"
+                    path.write_bytes(image)
+                cmd.extend(["-i", str(path)])
+            spacing = ", 0.5 seconds apart" if streaming else ""
+            instruction = (f"Use only these chronological images{spacing}. "
+                           "Never call tools or access files. Return only the requested answer.\n")
+            self.calls += 1
+            proc = subprocess.run(cmd + ["--", "-"], input=instruction + prompt, cwd=wd,
+                                  env=self.env, text=True, capture_output=True, timeout=self.args.timeout)
+            return _parse_codex_response(proc)
+
+
 class Codex(QwenVL):
     GENERATION_FAILURE_HINT = "Re-run run_codex.py with a new --out directory."
 
     def _model_init(self):
         self.calls = 0
         self.reader = None
-        self.env = os.environ.copy()
-        for key in list(self.env):
-            if key.startswith(("OPENAI_", "AZURE_OPENAI_", "HF_TOKEN")) or key == "CODEX_API_KEY":
-                self.env.pop(key)
         if self.args.live:
-            with tempfile.TemporaryDirectory() as wd:
-                status = subprocess.run(["codex", "login", "status"], cwd=wd,
-                                        env=self.env, text=True, capture_output=True)
-                if status.returncode or "logged in using chatgpt" not in (status.stdout+status.stderr).lower():
-                    raise RuntimeError("ChatGPT login required. Check codex login status.")
-                print(subprocess.check_output(["codex","--version"], cwd=wd, env=self.env, text=True))
+            self.cli = CodexCLI(self.args)
 
     def _open_video(self, path):
         self.reader = FFmpegReader(path)
@@ -142,20 +177,6 @@ class Codex(QwenVL):
         self.calls += 1
         if not self.args.live:
             return "no"
-        if self.calls > self.args.max_calls:
-            raise RuntimeError("Call budget reached")
-        with tempfile.TemporaryDirectory(prefix="spot-") as wd:
-            cmd = ["codex", "exec", "--ignore-user-config", "--ephemeral", "--json",
-                   "--sandbox", "read-only", "--skip-git-repo-check", "-m", self.args.model,
-                   "-c", 'model_reasoning_effort="low"', "-c", 'web_search="disabled"']
-            for i, frame in enumerate(frames):
-                path = Path(wd) / f"{i:02d}.png"
-                Image.fromarray(frame).save(path)
-                cmd.extend(["-i", str(path)])
-            instruction = ("Use only these chronological images, 0.5 seconds apart. "
-                           "Never call tools or access files. Return only the requested answer.\n")
-            p = subprocess.run(cmd + ["--", "-"], input=instruction+prompt, cwd=wd,
-                               env=self.env, text=True, capture_output=True, timeout=300)
-            answer, usage = _parse_codex_response(p)
-            print(self.calls, self.args.model, len(frames), usage, flush=True)
-            return answer
+        answer, usage = self.cli.complete(prompt, frames, streaming=True)
+        print(self.calls, self.args.model, len(frames), usage, flush=True)
+        return answer

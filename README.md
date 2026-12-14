@@ -143,9 +143,13 @@ pip install "transformers>=4.57,<5" accelerate qwen-vl-utils decord tqdm pillow 
 
 See `scripts/` for instructions on running inference and scoring.
 
-## Codex CLI detection pilot
+## Codex CLI detection
 
-See [Running PNR and ABD with a ChatGPT plan](docs/codex-plan.md) for setup, offline call estimates and scoring with `run_codex.py`.
+`run_codex.py` defaults to Section 5 first-match T-score@1 for PNR and ABD.
+Each request packs 64 frames into four chronological grids. Use
+`--images-per-request 8` for eight grids or `--protocol streaming` for the
+original sliding-window pilot. See [the Codex guide](docs/codex-plan.md)
+for setup, offline call estimates, live runs and checkpoint resume.
 
 ## Adding a model
 
